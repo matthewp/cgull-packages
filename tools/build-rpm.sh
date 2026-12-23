@@ -46,7 +46,11 @@ done
 
 # The signature makes each signing's bytes different, so a package is
 # signed once: after that the published copy is the package.
-digest() { rpm -qp --nosignature --qf '%{SHA256HEADER} %{PAYLOADDIGEST}\n' "$1"; }
+digest() {
+  d=$(rpm -qp --nosignature --qf '%{SHA256HEADER} %{PAYLOADSHA256}' "$1")
+  case $d in *[!0-9a-f\ ]* | '' | ' ') echo "can't read the digests of $1: $d" >&2; return 1 ;; esac
+  echo "$d"
+}
 for u in */Packages/*.rpm.unsigned; do
   [ -e "$u" ] || continue
   rel=${u%.unsigned}
@@ -54,7 +58,8 @@ for u in */Packages/*.rpm.unsigned; do
   case $(published "rpm/$rel" "$rel") in
     same) ;;   # can't happen for an unsigned copy, but harmless
     differs)
-      if [ "$(digest "$rel.published")" = "$(digest "$u")" ]; then
+      pub=$(digest "$rel.published") orig=$(digest "$u")
+      if [ "$pub" = "$orig" ]; then
         mv "$rel.published" "$rel"
         echo "$rel: already published"
       else
