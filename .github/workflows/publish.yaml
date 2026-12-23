@@ -87,10 +87,14 @@ jobs:
         if: always()
         run: rm -f repo.key
 
+      # Artifacts can't hold names with a colon, like FreeBSD:14:amd64
+      - name: Pack the catalogues
+        run: tar -cf site-freebsd.tar -C site freebsd
+
       - uses: actions/upload-artifact@v4
         with:
           name: site-freebsd
-          path: site/freebsd
+          path: site-freebsd.tar
           retention-days: 7
 
   publish:
@@ -112,7 +116,10 @@ jobs:
         if: needs.freebsd.result == 'success'
         with:
           name: site-freebsd
-          path: site/freebsd
+
+      - name: Unpack the FreeBSD catalogues
+        if: needs.freebsd.result == 'success'
+        run: mkdir -p site && tar -xf site-freebsd.tar -C site && rm site-freebsd.tar && find site/freebsd -type f
 
       - name: Signing key
         env:
