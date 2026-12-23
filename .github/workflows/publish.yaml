@@ -1,0 +1,161 @@
+name: Publish
+
+# Rebuild the apt, dnf and FreeBSD pkg repositories at pkg.cgull.org from
+# the release each file in projects/ names, sign them and upload them to
+# the R2 bucket. A project's release pushes its new tag to its file here,
+# which runs this; it also runs once a day and by hand, rebuilding the
+# same thing.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '41 6 * * *'
+  workflow_dispatch:
+
+# One publish at a time; a push that comes in while one runs waits for it,
+# then publishes everything main has by then.
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.fetch.outputs.sha }}
+      freebsd: ${{ steps.fetch.outputs.freebsd }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Download each project's packages
+        id: fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          tools/fetch.sh projects incoming
+          if ls incoming/pkg/*.pkg >/dev/null 2>&1; then echo freebsd=true >> "$GITHUB_OUTPUT"; fi
+          { echo '### Releases'; echo; sed 's/^/- /' incoming/sources; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: incoming
+          path: incoming
+          retention-days: 7
+
+  # pkg repo needs FreeBSD. The catalogue doesn't depend on the version it
+  # runs on, so one VM signs every ABI's.
+  freebsd:
+    needs: fetch
+    if: needs.fetch.outputs.freebsd == 'true'
+    runs-on: ubuntu-24.04
+    environment: publish
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.fetch.outputs.sha }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: incoming
+          path: incoming
+
+      # A file rather than an environment variable, so that the VM's
+      # setup never prints it; it's gone before the files come back.
+      - name: Signing key
+        env:
+          KEY: ${{ secrets.FREEBSD_REPO_KEY }}
+        run: (umask 077 && printf '%s\n' "$KEY" > repo.key)
+
+      - name: Catalogues
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "14.3"
+          usesh: true
+          prepare: pkg install -y curl
+          run: |
+            set -e
+            trap 'rm -f repo.key' EXIT
+            tools/build-freebsd.sh incoming/pkg site repo.key
+
+      - name: Remove the key
+        if: always()
+        run: rm -f repo.key
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: site-freebsd
+          path: site/freebsd
+          retention-days: 7
+
+  publish:
+    needs: [fetch, freebsd]
+    if: ${{ !cancelled() && needs.fetch.result == 'success' && (needs.freebsd.result == 'success' || needs.freebsd.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    environment: publish
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.fetch.outputs.sha }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: incoming
+          path: incoming
+
+      - uses: actions/download-artifact@v4
+        if: needs.freebsd.result == 'success'
+        with:
+          name: site-freebsd
+          path: site/freebsd
+
+      - name: Signing key
+        env:
+          KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          (umask 077 && mkdir "$RUNNER_TEMP/gnupg" && printf '%s\n' "$KEY" > "$RUNNER_TEMP/signing.asc")
+          export GNUPGHOME=$RUNNER_TEMP/gnupg
+          gpg --batch --quiet --import "$RUNNER_TEMP/signing.asc"
+          fpr=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr/ { print $10; exit }')
+          [ "$fpr" = "$(gpg --batch --with-colons --show-keys keys/cgull.asc | awk -F: '/^fpr/ { print $10; exit }')" ] ||
+            { echo "the secret key isn't the one in keys/"; exit 1; }
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          echo "SIGNING_KEY=$fpr" >> "$GITHUB_ENV"
+
+      - name: apt
+        run: |
+          sudo apt-get install -y -qq apt-utils >/dev/null
+          tools/build-apt.sh incoming/deb site
+
+      - name: dnf
+        run: |
+          docker run --rm -v "$PWD:/w" -v "$RUNNER_TEMP/signing.asc:/signing.asc:ro" -w /w \
+            -e SIGNING_KEY -e GNUPGHOME=/root/.gnupg fedora:latest sh -c '
+              set -e
+              dnf install -y -q rpm-sign createrepo_c gnupg2 diffutils >/dev/null
+              gpg --batch --quiet --import /signing.asc
+              tools/build-rpm.sh incoming/rpm site
+              chown -R '"$(id -u):$(id -g)"' site'
+
+      - name: Forget the signing key
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gnupg" "$RUNNER_TEMP/signing.asc"
+
+      - name: Keys and configuration files
+        run: cp -R static/. site/
+
+      - name: Upload
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: tools/upload.sh site
+
+      - name: Check what's published
+        run: python3 tools/versions.py | tee -a "$GITHUB_STEP_SUMMARY"
